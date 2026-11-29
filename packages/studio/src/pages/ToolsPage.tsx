@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
     AudioWaveform,
     Check,
@@ -36,17 +36,19 @@ import {
     usePlayerState,
 } from "@piano/ui";
 import {
+    cancelAmtSessionDispose,
     clearModelAssets,
     downloadModelAssets,
     isModelDownloaded,
+    scheduleAmtSessionDispose,
     transcribeAudio,
     type AssetDownloadProgress,
-    type TranscribeOutput,
-    type TranscribeProgress,
 } from "../amt/transcribe";
 import { serverApi, type ServerAmtInstallState } from "../adapters/serverAdapter";
 import { studioPlayer } from "../audio/player";
+import { downloadBlob } from "../store/helpers";
 import { useStudio } from "../store/studio";
+import { useTranscribeStore } from "../store/transcribe";
 
 const AMT_SOURCE_LABELS: Record<"env" | "managed" | "npm" | "path", string> = {
     env: "环境变量",
@@ -60,6 +62,14 @@ function formatDur(sec: number): string {
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+function downloadMidi(bytes: Uint8Array, name: string): void {
+    const safe = name.trim().replace(/[\\/:*?"<>|\r\n\t]/g, "_").slice(0, 100) || "转录曲目";
+    downloadBlob(new Blob([bytes.slice().buffer], { type: "audio/midi" }), `${safe}.mid`);
+}
+
+// 本地转录可能在离开工具页后继续跑，取消控制器不能放在组件 ref 里
+let localAbortController: AbortController | null = null;
+
 export function ToolsPage() {
     const mode = useStudio((s) => s.mode);
     const libraries = useStudio((s) => s.libraries);
@@ -71,15 +81,31 @@ export function ToolsPage() {
     const [toolTab, setToolTab] = useState<"amt" | "inspect">("amt");
     const playerState = usePlayerState(studioPlayer);
 
-    // Local AMT state
-    const [audioFile, setAudioFile] = useState<File | null>(null);
-    const [songName, setSongName] = useState("");
+    // 回到工具页时取消待释放；离开后延迟卸载 ONNX session，避免模型常驻内存
+    useEffect(() => {
+        cancelAmtSessionDispose();
+        return () => scheduleAmtSessionDispose();
+    }, []);
+
+    // Local AMT state（跨页面/刷新保留）
+    const {
+        audioFile,
+        songName,
+        localOutput,
+        localBusy,
+        localProgress,
+        serverJobId,
+        serverJobState,
+        setAudioFile,
+        setSongName,
+        setLocalOutput,
+        setLocalBusy,
+        setLocalProgress,
+        setServerJobId,
+        setServerJobState,
+    } = useTranscribeStore();
     const [modelReady, setModelReady] = useState<boolean | null>(null);
     const [dlProgress, setDlProgress] = useState<AssetDownloadProgress | null>(null);
-    const [amtProgress, setAmtProgress] = useState<TranscribeProgress | null>(null);
-    const [localOutput, setLocalOutput] = useState<TranscribeOutput | null>(null);
-    const [localBusy, setLocalBusy] = useState(false);
-    const abortRef = useRef<AbortController | null>(null);
 
     // Server AMT state
     const [serverAmtStatus, setServerAmtStatus] = useState<{
@@ -104,14 +130,6 @@ export function ToolsPage() {
         Array<{ bvid: string; title: string; author: string; duration: number; play: number }>
     >([]);
     const [biliBusy, setBiliBusy] = useState(false);
-    const [serverJobId, setServerJobId] = useState<string | null>(null);
-    const [serverJobState, setServerJobState] = useState<{
-        stage: string;
-        progress: number;
-        message?: string;
-        error?: string;
-        result?: { noteCount: number; duration: number };
-    } | null>(null);
     const [serverBusy, setServerBusy] = useState(false);
     const serverJobActive =
         serverJobState !== null && serverJobState.stage !== "done" && serverJobState.stage !== "error";
@@ -204,6 +222,7 @@ export function ToolsPage() {
                 const job = await serverApi.getTranscribeJob(serverJobId);
                 if (cancelled) return;
                 setServerJobState({
+                    name: job.name,
                     stage: job.stage,
                     progress: job.progress,
                     message: job.message,
@@ -260,14 +279,15 @@ export function ToolsPage() {
     const handleLocalTranscribe = async () => {
         if (!audioFile) return;
         const ctrl = new AbortController();
-        abortRef.current = ctrl;
+        localAbortController = ctrl;
         setLocalBusy(true);
         setLocalOutput(null);
+        setLocalProgress(null);
         try {
             const out = await transcribeAudio(audioFile, {
                 lowLoad: true,
                 signal: ctrl.signal,
-                onProgress: (p) => setAmtProgress(p),
+                onProgress: (p) => setLocalProgress(p),
             });
             setLocalOutput(out);
             notify({
@@ -283,13 +303,13 @@ export function ToolsPage() {
             });
         } finally {
             setLocalBusy(false);
-            abortRef.current = null;
+            localAbortController = null;
         }
     };
 
-    const startServerJob = (jobId: string) => {
+    const startServerJob = (jobId: string, name?: string) => {
         setServerJobId(jobId);
-        setServerJobState({ stage: "queued", progress: -1, message: "已提交，等待处理…" });
+        setServerJobState({ name, stage: "queued", progress: -1, message: "已提交，等待处理…" });
         void serverApi.getTranscribeStatus().then(setServerAmtStatus).catch(() => {});
     };
 
@@ -299,7 +319,7 @@ export function ToolsPage() {
         setServerBusy(true);
         try {
             const { jobId } = await serverApi.startTranscribeUpload(audioFile, title);
-            startServerJob(jobId);
+            startServerJob(jobId, title);
         } catch (err) {
             notify({
                 title: "提交服务端转录失败",
@@ -344,6 +364,25 @@ export function ToolsPage() {
             // 任务可能已过期，忽略
         }
         void serverApi.getTranscribeStatus().then(setServerAmtStatus).catch(() => {});
+    };
+
+    const handleDownloadLocalMidi = () => {
+        if (!localOutput) return;
+        downloadMidi(localOutput.midi, songName || "转录曲目");
+    };
+
+    const handleDownloadServerMidi = async () => {
+        if (!serverJobId) return;
+        try {
+            const midi = await serverApi.downloadTranscribeMidi(serverJobId);
+            downloadMidi(midi, serverJobState?.name || songName || "转录曲目");
+        } catch (err) {
+            notify({
+                title: "下载 MIDI 失败",
+                message: err instanceof Error ? err.message : String(err),
+                color: "red",
+            });
+        }
     };
 
     const handleSearchBili = async () => {
@@ -481,6 +520,7 @@ export function ToolsPage() {
                                 setAudioFile(f);
                                 setSongName(f.name.replace(/\.[^.]+$/, ""));
                                 setLocalOutput(null);
+                                setLocalProgress(null);
                             }}
                         />
 
@@ -508,7 +548,7 @@ export function ToolsPage() {
                                     <Button
                                         type="button"
                                         color="secondary"
-                                        onClick={() => abortRef.current?.abort()}
+                                        onClick={() => localAbortController?.abort()}
                                     >
                                         取消
                                     </Button>
@@ -516,9 +556,9 @@ export function ToolsPage() {
                             </div>
                         )}
 
-                        {amtProgress && (
+                        {localProgress && (
                             <div className="rounded-lg border border-ore-divider bg-ore-sunken px-3 py-2 text-[12px]">
-                                {amtProgress.message} · {amtProgress.percent.toFixed(0)}%
+                                {localProgress.message} · {localProgress.percent.toFixed(0)}%
                             </div>
                         )}
 
@@ -544,6 +584,14 @@ export function ToolsPage() {
                                             }
                                         >
                                             <Play size={13} /> 试听结果
+                                        </Button>
+                                        <Button
+                                            type="button"
+                                            color="secondary"
+                                            size="sm"
+                                            onClick={handleDownloadLocalMidi}
+                                        >
+                                            <Download size={13} /> 下载 MIDI
                                         </Button>
                                         <Button
                                             type="button"
@@ -826,6 +874,14 @@ export function ToolsPage() {
                                                 }
                                             >
                                                 <Play size={13} /> 试听
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                color="secondary"
+                                                onClick={() => void handleDownloadServerMidi()}
+                                            >
+                                                <Download size={13} /> 下载 MIDI
                                             </Button>
                                             <Button
                                                 type="button"

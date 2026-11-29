@@ -416,13 +416,19 @@ export function transcribeRoutes(
         return new Response(blob, { status: 206, headers });
     });
 
-    // GET /api/transcribe/jobs/:id/midi —— 转录结果原始 MIDI（试听）
+    // GET /api/transcribe/jobs/:id/midi —— 转录结果原始 MIDI（试听/下载）
     app.get("/jobs/:id/midi", jobRole(), (c) => {
         const id = c.req.param("id") ?? "";
-        if (!jobs.visible(id, getToken(c))) return c.json({ error: "任务不存在或尚未转录完成" }, 404);
+        const job = jobOr404(c, id);
+        if (!job) return c.json({ error: "任务不存在或尚未转录完成" }, 404);
         const midi = jobs.midi(id);
         if (!midi) return c.json({ error: "任务不存在或尚未转录完成" }, 404);
-        return c.body(midi, 200, { "content-type": "audio/midi", "cache-control": "no-store" });
+        const fileName = encodeURIComponent(`${job.name || id}.mid`);
+        return c.body(midi, 200, {
+            "content-type": "audio/midi",
+            "content-disposition": `attachment; filename*=UTF-8''${fileName}`,
+            "cache-control": "no-store",
+        });
     });
 
     // DELETE /api/transcribe/jobs/:id —— 放弃任务并清理临时文件

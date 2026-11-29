@@ -208,7 +208,11 @@ let activeJobs = 0;
 
 /** 释放内存中的 ONNX session / WASM / 加载器（保留 Cache Storage，下次可直接重新创建） */
 export function releaseAmtSession(): void {
-    if (activeJobs > 0) return;
+    // 页面已经离开但转录还没跑完：等任务结束后再释放，避免中途打断
+    if (activeJobs > 0) {
+        scheduleAmtSessionDispose(15_000);
+        return;
+    }
     if (disposeTimer) {
         clearTimeout(disposeTimer);
         disposeTimer = null;

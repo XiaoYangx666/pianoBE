@@ -248,7 +248,7 @@ POST   /api/transcribe/jobs           上传音频 → 创建转录任务（admi
 GET    /api/transcribe/jobs/:id       任务状态（stage/percent/noteCount/…）
 GET    /api/transcribe/jobs/:id/events  SSE 进度（percent 为 -1 时无法估算）
 GET    /api/transcribe/jobs/:id/audio  原始音频试听（支持 Range）
-GET    /api/transcribe/jobs/:id/midi   转录结果 .mid（试听）
+GET    /api/transcribe/jobs/:id/midi   转录结果 .mid（试听/下载）
 GET    /api/transcribe/jobs/:id/code   游戏内导入码
 GET    /api/transcribe/jobs/:id/song   转录结果的 PBE3（BDS 直接写入存储卡）
 PATCH  /api/transcribe/jobs/:id       { name } 改任务名
