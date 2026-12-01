@@ -2,23 +2,27 @@ import { expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { compilePerformanceSource, orderVfxPlugins, registerVfxPlugin, timelineTickAt, vfxRegistry, type PerformanceCue } from "@piano/vfx";
 import { BUILTIN_PLUGINS } from "@piano/plugins";
+import { RuntimeScope } from "@begame/minecraft/scope";
 
 let currentTick = 1000;
 const intervals = new Map<number, () => void>();
 let nextIntervalId = 1;
 
+const hostScope = new RuntimeScope({
+    now: () => currentTick,
+    schedule: () => { throw new Error("expected a recurring timer"); },
+    interval: (_ticks, callback) => {
+        const id = nextIntervalId++;
+        intervals.set(id, callback);
+        return { cancel: () => intervals.delete(id) };
+    },
+});
+mock.module("@platform/host", () => ({ hostScope }));
+
 mock.module("@minecraft/server", () => ({
     system: {
         get currentTick() {
             return currentTick;
-        },
-        runInterval(callback: () => void) {
-            const id = nextIntervalId++;
-            intervals.set(id, callback);
-            return id;
-        },
-        clearRun(id: number) {
-            intervals.delete(id);
         },
     },
 }));

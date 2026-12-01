@@ -22,7 +22,8 @@ mock.module("@minecraft/server", () => ({
 }));
 
 const { SCORE_STAND_ENTITY, SCORE_MOUNTED, SCORE_SPREAD, PianoDisplay, PIANO_DISPLAY, pianoDisplayType,
-    recoverScoreStand, removeScoreStand, removeDormantDisplay } = await import("../src/platform/display");
+    pianoDisplayEntity, reconcilePianoVisual, recoverScoreStand, removeScoreStand, removeDormantDisplay,
+    removeDuplicateDisplay } = await import("../src/platform/display");
 const { grandDefinition } = await import("../src/domain/instrument/definition");
 let libraryManager: MidiManager;
 mock.module("@app/midi", () => ({
@@ -31,6 +32,7 @@ mock.module("@app/midi", () => ({
 const { listTab } = await import("../src/app/ui/midi/shared");
 
 const ANCHOR = "pbe:anchor";
+const ANCHOR_DIMENSION = "pbe:anchor_dimension";
 const PLAYBACK = "pbe:playback";
 const SETTINGS = "pbe:settings_v1";
 
@@ -39,8 +41,10 @@ class FakeEntity {
     typeId = PIANO_DISPLAY;
     isValid = true;
     removed = false;
+    dimension = { id: "test" };
     location = { x: 0, y: 0, z: 0 };
     rotation = { x: 0, y: 180 };
+    card?: { typeId: string; nameTag: string };
     properties = new Map<string, number | boolean>();
     dynamicProperties = new Map<string, unknown>();
     constructor(id: string) { this.id = id; }
@@ -57,8 +61,21 @@ class FakeEntity {
     setProperty(key: string, value: number | boolean) { this.properties.set(key, value); }
     getProperty(key: string) { return this.properties.get(key); }
     getRotation() { return this.rotation; }
+    getComponent() {
+        return { container: {
+            isValid: this.isValid,
+            getItem: () => this.card,
+            setItem: (_index: number, card: FakeEntity["card"]) => { this.card = card; },
+        } };
+    }
     remove() { this.removed = true; this.isValid = false; }
-    teleport(point: { x: number; y: number; z: number }) { this.location = point; }
+    teleport(point: { x: number; y: number; z: number }, options?: {
+        dimension?: { id: string }; rotation?: { x: number; y: number };
+    }) {
+        this.location = point;
+        if (options?.dimension) this.dimension = options.dimension;
+        if (options?.rotation) this.rotation = options.rotation;
+    }
     setRotation(value: { x: number; y: number }) { this.rotation = value; }
 }
 
@@ -67,7 +84,9 @@ function fixture() {
     const dimension = {
         id: "test",
         isChunkLoaded: () => true,
-        getEntities: ({ type }: { type: string }) => entities.filter(entity => entity.isValid && entity.typeId === type),
+        getEntities: ({ type, location, maxDistance }: { type: string; location: FakeEntity["location"]; maxDistance: number }) =>
+            entities.filter(entity => entity.isValid && entity.typeId === type &&
+                Math.hypot(entity.location.x - location.x, entity.location.y - location.y, entity.location.z - location.z) <= maxDistance),
         spawnEntity: (type: string, point: { x: number; y: number; z: number }, options: { initialRotation: number }) => {
             const entity = new FakeEntity(`e${entities.length + 1}`);
             entity.typeId = type;
@@ -197,7 +216,7 @@ describe("PianoDisplay lifecycle", () => {
         entities.push(entity);
 
         expect(PianoDisplay.recover(location, point).playback).toBeUndefined();
-        expect(entity.getDynamicPropertyIds()).toEqual([ANCHOR, "pbe:playback_v10"]);
+        expect(entity.getDynamicPropertyIds()).toEqual([ANCHOR, "pbe:playback_v10", ANCHOR_DIMENSION]);
     });
 
     test("removes malformed playback and recovers the display even if one legacy key cannot be removed", () => {
@@ -223,16 +242,47 @@ describe("PianoDisplay lifecycle", () => {
             const display = PianoDisplay.recover(location, point);
             expect(display.playback).toBeUndefined();
             expect(display.settings.volume).toBe(42);
-            expect(entity.getDynamicPropertyIds()).toEqual([ANCHOR, SETTINGS, blocked]);
+            expect(entity.getDynamicPropertyIds()).toEqual([ANCHOR, SETTINGS, blocked, ANCHOR_DIMENSION]);
             expect(warn).toHaveBeenCalledTimes(2);
 
             entity.setDynamicProperty = write;
             expect(PianoDisplay.recover(location, point).playback).toBeUndefined();
-            expect(entity.getDynamicPropertyIds()).toEqual([ANCHOR, SETTINGS]);
+            expect(entity.getDynamicPropertyIds()).toEqual([ANCHOR, SETTINGS, ANCHOR_DIMENSION]);
             expect(warn).toHaveBeenCalledTimes(2);
         } finally {
             setDiagnosticSink(undefined);
         }
+    });
+
+    test("dismantle can find a bound display outside the local query and reconciliation keeps its entity", () => {
+        const { entities, location, point } = fixture();
+        const display = PianoDisplay.recover(location, point);
+        display.bind(location);
+        const entity = entities[0];
+        entity.teleport({ x: 200, y: 50, z: 200 }, { dimension: { id: "other" }, rotation: { x: 5, y: 90 } });
+        expect(pianoDisplayEntity(location, point)?.id).toBe(entity.id);
+        reconcilePianoVisual(display.entity, location, point);
+        expect(entity.location).toEqual(point);
+        expect(entity.dimension.id).toBe(location.dimension.id);
+        expect(entity.rotation).toEqual({ x: 0, y: 180 });
+        expect(entities).toHaveLength(1);
+        entity.teleport({ x: 200, y: 50, z: 200 });
+        display.dispose(false);
+        expect(pianoDisplayEntity(location, point)).toBeUndefined();
+        expect(entity.isValid).toBe(true);
+    });
+
+    test("a returning duplicate transfers its card to the replacement display", () => {
+        const { entities, location, point } = fixture();
+        const keep = PianoDisplay.recover(location, point);
+        const duplicate = new FakeEntity("duplicate");
+        const card = { typeId: "pbe:music_card", nameTag: "Original card" };
+        duplicate.card = card;
+
+        expect(removeDuplicateDisplay(duplicate as never, keep.entity, location, point)).toBe(true);
+        expect(entities[0].card).toBe(card);
+        expect(duplicate.card).toBeUndefined();
+        expect(duplicate.isValid).toBe(false);
     });
 
     test("display type follows the instrument definition", () => {

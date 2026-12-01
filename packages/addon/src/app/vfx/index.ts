@@ -1,4 +1,6 @@
 import { createLogger } from "@runtime/log";
+import { PianoScope } from "@runtime/scope";
+import { hostScope } from "@platform/host";
 import { registerVfxCommands } from "./commands";
 import * as vfxHost from "./host";
 import { registerVfxPlugins } from "./plugins";
@@ -14,5 +16,5 @@ export function registerVfx() {
     }
     registerVfxPlugins();
     registerVfxRuntime();
-    registerVfxCommands();
+    registerVfxCommands(new PianoScope(hostScope, "vfxCommands"));
 }

@@ -1,7 +1,7 @@
 import { reportDiagnostic } from "@piano/core";
 import { reconcileEntityTransform, releaseVisual } from "@begame/minecraft";
 import { Entity, EntityComponentTypes, Vector3, system } from "@minecraft/server";
-import type { InstrumentLocation } from "@platform/instrumentLocation";
+import { instrumentKey, type InstrumentLocation } from "@platform/instrumentLocation";
 import type { Cardinal_Direction } from "@domain/types";
 import type { PlaybackRecord } from "@domain/playback/playbackRecord";
 import { PlaybackStore } from "@platform/storage/playbackStore";
@@ -23,6 +23,7 @@ export function pianoDisplayType(location: InstrumentLocation) {
     return location.definition?.displayId ?? PIANO_DISPLAY;
 }
 const ANCHOR = "pbe:anchor";
+const ANCHOR_DIMENSION = "pbe:anchor_dimension";
 const SETTINGS = "pbe:settings_v1";
 const LOWEST_KEY = 21;
 const KEY_COUNT = 88;
@@ -39,18 +40,46 @@ export function displayAnchor(entity: Entity): Vector3 | undefined {
     return typeof anchor === "object" ? anchor : undefined;
 }
 
+export function displayAnchorDimension(entity: Entity): string | undefined {
+    const id = entity.getDynamicProperty(ANCHOR_DIMENSION);
+    return typeof id === "string" ? id : undefined;
+}
+
+function scoreStandPoint(location: InstrumentLocation, center: Vector3): Vector3 {
+    const offset = scoreStandOffset(RightOffsets[location.direction], location.definition === grandDefinition);
+    return { x: center.x + offset.x, y: center.y + offset.y, z: center.z + offset.z };
+}
+
+export function reconcilePianoVisual(entity: Entity, location: InstrumentLocation, center: Vector3) {
+    const point = entity.typeId === SCORE_STAND_ENTITY ? scoreStandPoint(location, center) : center;
+    const yaw = YAW[location.direction];
+    if (entity.dimension.id !== location.dimension.id) {
+        entity.teleport(point, { dimension: location.dimension, rotation: { x: 0, y: yaw } });
+    } else {
+        reconcileEntityTransform(entity, point, yaw);
+    }
+    if (displayAnchorDimension(entity) !== location.dimension.id) {
+        entity.setDynamicProperty(ANCHOR_DIMENSION, location.dimension.id);
+    }
+}
+
+const boundDisplays = new Map<string, PianoDisplay>();
+
 function ownedDisplays(location: InstrumentLocation, point: Vector3, type = pianoDisplayType(location), maxDistance = .25) {
     const { dimension, pos } = location;
     return dimension.getEntities({ type, location: point, maxDistance })
         .filter(candidate => {
             const anchor = displayAnchor(candidate);
-            return anchor?.x === pos.x && anchor.y === pos.y && anchor.z === pos.z;
+            return anchor?.x === pos.x && anchor.y === pos.y && anchor.z === pos.z &&
+                (displayAnchorDimension(candidate) ?? dimension.id) === dimension.id;
         });
 }
 
 /** 找到这架钢琴当前的显示实体（未加载返回 undefined）。 */
 export function pianoDisplayEntity(location: InstrumentLocation, point: Vector3): Entity | undefined {
     try {
+        const bound = boundDisplays.get(instrumentKey(location.dimension, location.pos))?.entity;
+        if (bound?.isValid && bound.typeId === pianoDisplayType(location)) return bound;
         return ownedDisplays(location, point)[0];
     } catch {
         return undefined;
@@ -60,11 +89,16 @@ export function pianoDisplayEntity(location: InstrumentLocation, point: Vector3)
 /** 显示实体上的卡槽槽位（真实 ItemStack 容器）。 */
 export function cardSlotOf(entity: Entity): ItemSlot | undefined {
     try {
-        const container = entity.getComponent(EntityComponentTypes.Inventory)?.container;
+        const container = displayInventory(entity);
         return container ? containerItemSlot(container, CARD_SLOT_INDEX) : undefined;
     } catch {
         return undefined;
     }
+}
+
+function displayInventory(entity: Entity) {
+    const container = entity.getComponent(EntityComponentTypes.Inventory)?.container;
+    return container?.isValid ? container : undefined;
 }
 
 export function readCardFromDisplay(entity: Entity) {
@@ -107,11 +141,10 @@ export function recoverScoreStand(location: InstrumentLocation, center: Vector3,
     const { dimension, pos, direction } = location;
     const candidates = ownedDisplays(location, center, SCORE_STAND_ENTITY, 2);
     const grand = location.definition === grandDefinition;
-    const offset = scoreStandOffset(RightOffsets[direction], grand);
-    const point = { x: center.x + offset.x, y: center.y + offset.y, z: center.z + offset.z };
+    const point = scoreStandPoint(location, center);
     const existing = candidates[0];
     if (existing) {
-        reconcileEntityTransform(existing, point, YAW[direction]);
+        reconcilePianoVisual(existing, location, center);
         if (existing.getProperty(SCORE_GRAND) !== grand) existing.setProperty(SCORE_GRAND, grand);
         if (existing.getProperty(SCORE_MOUNTED) !== true) existing.setProperty(SCORE_MOUNTED, true);
         if (existing.getProperty(SCORE_VARIANT) !== variant) existing.setProperty(SCORE_VARIANT, variant);
@@ -122,6 +155,7 @@ export function recoverScoreStand(location: InstrumentLocation, center: Vector3,
     const entity = dimension.spawnEntity(identifier, point, { initialRotation: YAW[direction] });
     try {
         entity.setDynamicProperty(ANCHOR, pos);
+        entity.setDynamicProperty(ANCHOR_DIMENSION, dimension.id);
         entity.setProperty(SCORE_GRAND, grand);
         entity.setProperty(SCORE_MOUNTED, true);
         entity.setProperty(SCORE_VARIANT, variant);
@@ -136,10 +170,36 @@ export function removePianoDisplay(entity: Entity) {
     releaseVisual(entity);
 }
 
+/** A moved display may return after an empty replacement has already spawned. */
+export function removeDuplicateDisplay(entity: Entity, keep: Entity, location: InstrumentLocation, center: Vector3): boolean {
+    const source = displayInventory(entity);
+    if (!source) return false;
+    const card = source.getItem(CARD_SLOT_INDEX);
+    if (isMusicCard(card)) {
+        const target = displayInventory(keep);
+        if (!target) return false;
+        source.setItem(CARD_SLOT_INDEX, undefined);
+        try {
+            if (target.getItem(CARD_SLOT_INDEX) === undefined) {
+                target.setItem(CARD_SLOT_INDEX, card);
+                setCardInserted(keep, true);
+            } else {
+                location.dimension.spawnItem(card, { ...center, y: center.y + .5 });
+            }
+        } catch (error) {
+            source.setItem(CARD_SLOT_INDEX, card);
+            throw error;
+        }
+    }
+    removePianoDisplay(entity);
+    return true;
+}
+
 export class PianoDisplay {
     private readonly release = new Map<number, number>();
     private readonly sent = new Array<number>(MASK_COUNT).fill(1);
     private readonly pendingStrikes = new Array<number>(MASK_COUNT).fill(0);
+    private bindingKey?: string;
     private light = 1;
     private config: PianoSettings;
     /** 最近一次成功写入动态属性的 JSON，避免重复写。 */
@@ -168,31 +228,30 @@ export class PianoDisplay {
         const entity = match ?? dimension.spawnEntity(identifier, point, { initialRotation: yaw });
         try {
             if (!match) entity.setDynamicProperty(ANCHOR, pos);
+            if (displayAnchorDimension(entity) !== dimension.id) entity.setDynamicProperty(ANCHOR_DIMENSION, dimension.id);
             const playbackStore = new PlaybackStore(entity, candidates);
             if (entity.getDynamicProperty(SETTINGS) === undefined) {
                 const migrated = candidates.map(candidate => candidate.getDynamicProperty(SETTINGS))
                     .find(saved => typeof saved === "string");
                 if (migrated !== undefined) entity.setDynamicProperty(SETTINGS, migrated);
             }
-            // 卡槽里的实际物品也要跟着走，不能只迁移数据。
-            if (!match) {
-                const target = cardSlotOf(entity);
-                for (const candidate of candidates) {
-                    const card = readCardFromDisplay(candidate);
-                    if (!card || !target || target.read() !== undefined) continue;
-                    target.write(card);
-                    cardSlotOf(candidate)?.write(undefined);
-                }
-            }
             const display = new PianoDisplay(entity, playbackStore);
             for (const candidate of candidates) {
-                if (candidate.id !== entity.id) removePianoDisplay(candidate);
+                if (candidate.id === entity.id) continue;
+                try { removeDuplicateDisplay(candidate, entity, location, point); }
+                catch (error) { reportDiagnostic("warn", "display", "清理重复显示实体失败", error); }
             }
             return display;
         } catch (error) {
             if (!match) entity.remove();
             throw error;
         }
+    }
+
+    bind(location: InstrumentLocation) {
+        const key = instrumentKey(location.dimension, location.pos);
+        boundDisplays.set(key, this);
+        this.bindingKey = key;
     }
 
     get playback() { return this.playbackStore.record; }
@@ -264,6 +323,7 @@ export class PianoDisplay {
     }
 
     dispose(remove: boolean) {
+        if (this.bindingKey !== undefined && boundDisplays.get(this.bindingKey) === this) boundDisplays.delete(this.bindingKey);
         if (remove) {
             removePianoDisplay(this.entity);
             return;

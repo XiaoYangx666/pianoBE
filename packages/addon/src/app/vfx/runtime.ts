@@ -1,4 +1,5 @@
 import { system } from "@minecraft/server";
+import type { Disposable } from "@begame/minecraft/scope";
 import type { PianoRuntime } from "@app/PianoRuntime";
 import { pianoWorld } from "@app/PianoWorld";
 import { DEFAULT_PIANO_SETTINGS, type PianoStageThemeId } from "@domain/piano/settings";
@@ -15,10 +16,12 @@ import {
 import { midiVfxTimeline, sessionVfxTimeline } from "./timeline";
 import { inspectInstrument, instrumentDestroyed, instrumentKey, type InstrumentLocation } from "@platform/assembly";
 import { isUnloadedChunkError } from "@platform/errors";
+import { hostScope } from "@platform/host";
 import { vfxInstrumentFor } from "@domain/instrument/definition";
 import { spawnVfxEmitter } from "@platform/vfxParticle";
 import { VfxPropRenderer } from "@platform/vfxProp";
 import { createLogger } from "@runtime/log";
+import { PianoScope } from "@runtime/scope";
 import { STAGE_PROP_REGISTRATIONS } from "./stagePropCatalog";
 
 const log = createLogger("vfx");
@@ -54,7 +57,8 @@ export interface VfxSession {
 
 const sessions = new Map<string, VfxSession>();
 const stageProps = new Map(STAGE_PROP_REGISTRATIONS.map(prop => [prop.id, prop]));
-let timer: number | undefined;
+const scope = new PianoScope(hostScope, "vfxRuntime");
+let timer: Disposable | undefined;
 let sent = 0;
 let failures = 0;
 let dropped = 0;
@@ -237,7 +241,7 @@ function startSession(location: InstrumentLocation, request: LabRequest | AutoRe
     if (!waitForDrain) {
         if (!initializeSession(session)) stopSession(session);
     }
-    timer ??= system.runInterval(updateTick);
+    timer ??= scope.interval(1, updateTick);
     return Math.max(0, (start - system.currentTick - 1) / 20);
 }
 
@@ -394,7 +398,7 @@ function updateTick() {
     peakCalls = Math.max(peakCalls, calls);
     if (calls) peakMs = Math.max(peakMs, Date.now() - started);
     if (!sessions.size && timer !== undefined) {
-        system.clearRun(timer);
+        timer.cancel();
         timer = undefined;
     }
 }
@@ -417,11 +421,14 @@ export function summarizeSessionChannels(session: VfxSession, seconds: number): 
 }
 
 export function registerVfxRuntime() {
-    pianoWorld.created.subscribe(piano => {
+    scope.subscribe(pianoWorld.created.subscribe.bind(pianoWorld.created), piano => {
+        const subscriptions = scope.child("piano");
+        subscriptions.own("dispose", piano.onDispose(() => subscriptions.dispose()));
         piano.setParticleOverrideProvider((songTime) => activeKeyParticleOverride(piano, songTime));
-        piano.transportSignal.subscribe(event => syncSongVfx(piano, event));
-        piano.settingsSignal.subscribe(() => refreshAutoVfx(piano));
-        piano.noteSignal.subscribe(note => {
+        subscriptions.own("provider", () => piano.setParticleOverrideProvider(undefined));
+        subscriptions.own("transport", piano.transportSignal.subscribe(event => syncSongVfx(piano, event)));
+        subscriptions.own("settings", piano.settingsSignal.subscribe(() => refreshAutoVfx(piano)));
+        subscriptions.own("notes", piano.noteSignal.subscribe(note => {
             if (note.source !== "manual") return;
             const settings = piano.settings ?? DEFAULT_PIANO_SETTINGS;
             if (settings.stageTheme === "off" || piano.getMidiPlayer().isPlaying()) return;
@@ -445,11 +452,16 @@ export function registerVfxRuntime() {
                 }
                 : undefined;
             wakeManualTheme(piano, settings.stageTheme, seed);
-        });
+        }));
     });
 
-    instrumentDestroyed.subscribe(location => {
+    scope.subscribe(instrumentDestroyed.subscribe.bind(instrumentDestroyed), location => {
         const session = getVfxSession(location);
         if (session) stopSession(session);
+    });
+    scope.own("sessions", () => {
+        for (const session of sessions.values()) stopSession(session);
+        sessions.clear();
+        timer = undefined;
     });
 }

@@ -5,15 +5,12 @@ import { RightOffsets } from "@domain/geometry/offsets";
 import { Signal } from "@domain/util/signal";
 import { definitionForPart, grandDefinition, pianoDefinition, type InstrumentDefinition } from "@domain/instrument/definition";
 import { pianoDisplayEntity, takeCardFromDisplay } from "@platform/display";
-import type { InstrumentLocation } from "@platform/instrumentLocation";
+import { instrumentKey, type InstrumentLocation } from "@platform/instrumentLocation";
 
+export { instrumentKey } from "@platform/instrumentLocation";
 export type { InstrumentLocation } from "@platform/instrumentLocation";
 export const instrumentPlaced = new Signal<InstrumentLocation>();
 export const instrumentDestroyed = new Signal<InstrumentLocation>();
-
-export function instrumentKey(dimension: Dimension, pos: Vector3): string {
-    return `${dimension.id}:${pos.x},${pos.y},${pos.z}`;
-}
 
 /** 乐器中心点（显示实体/声音/粒子共用的基准位置）。 */
 export function instrumentCenter(location: InstrumentLocation): Vector3 {

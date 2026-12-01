@@ -2,13 +2,16 @@ import { hostScope } from "@platform/host";
 import { createLogger } from "@runtime/log";
 import { PianoScope } from "@runtime/scope";
 import { ButtonState, InputButton, Player, Vector3, system, world } from "@minecraft/server";
-import type { EntityLoadAfterEvent, PlayerButtonInputAfterEvent } from "@minecraft/server";
+import type { Entity, EntityLoadAfterEvent, PlayerButtonInputAfterEvent } from "@minecraft/server";
 import { grandDefinition } from "@domain/instrument/definition";
 import {
     destroyInstrument, inspectInstrument, instrumentDestroyed, instrumentKey, instrumentPlaced,
     type InstrumentLocation, resolveInstrument,
 } from "@platform/assembly";
-import { displayAnchor, PIANO_DISPLAY, pianoDisplayType, removeDormantDisplay, removePianoDisplay, SCORE_MOUNTED, SCORE_STAND_ENTITY } from "@platform/display";
+import {
+    displayAnchor, displayAnchorDimension, PIANO_DISPLAY, pianoDisplayType, reconcilePianoVisual,
+    removeDormantDisplay, removeDuplicateDisplay, removePianoDisplay, SCORE_MOUNTED, SCORE_STAND_ENTITY,
+} from "@platform/display";
 import { hitsGrandPanel, pickScorePage, pickPianoKey, pickPianoMenu, pickPianoPanel, pianoEye, pianoRay } from "@domain/geometry/keyRay";
 import { PianoRuntime, pianoCenter } from "@app/PianoRuntime";
 import { playerVelocity } from "@app/playerSound";
@@ -24,6 +27,8 @@ class PianoWorld {
     readonly created = new Signal<PianoRuntime>();
     private readonly pianos = new Map<string, PianoRuntime>();
     private readonly active = new Set<PianoRuntime>();
+    private readonly deferredVisuals = new Map<string, Entity>();
+    private readonly checkedBlockTicks = new Set<string>();
     private nearby = new Map<string, Vector3[]>();
     private inputTick = -1;
     private readonly handled = new Set<string>();
@@ -35,29 +40,9 @@ class PianoWorld {
         this.scope.interval(SWEEP_INTERVAL, () => this.sweep());
         this.scope.interval(1, () => this.tick());
         const onEntityLoad = ({ entity }: EntityLoadAfterEvent) => {
-            const isScore = entity.typeId === SCORE_STAND_ENTITY;
-            if (!isScore && entity.typeId !== PIANO_DISPLAY && entity.typeId !== grandDefinition.displayId) return;
-            system.run(() => {
-                if (!entity.isValid) return;
-                const pos = displayAnchor(entity);
-                if (!pos || (isScore && entity.getProperty(SCORE_MOUNTED) !== true)) { removePianoDisplay(entity); return; }
-                const dimension = entity.dimension;
-                if (!dimension.isChunkLoaded(pos)) return;
-                const block = dimension.getBlock(pos);
-                const location = block && resolveInstrument(block);
-                if (!location || (!isScore && pianoDisplayType(location) !== entity.typeId) ||
-                    location.pos.x !== pos.x || location.pos.y !== pos.y || location.pos.z !== pos.z) {
-                    removePianoDisplay(entity);
-                    return;
-                }
-                const integrity = inspectInstrument(location);
-                if (integrity === "incomplete") { removePianoDisplay(entity); return; }
-                if (integrity === "unloaded" || !this.isNear(location)) return;
-                const current = this.get(location);
-                const activeId = isScore ? current?.scoreId : current?.displayId;
-                if ((activeId || (isScore && current?.settings?.scoreMounted === false)) &&
-                    activeId !== entity.id && entity.isValid) removePianoDisplay(entity);
-            });
+            if (entity.typeId !== SCORE_STAND_ENTITY && entity.typeId !== PIANO_DISPLAY &&
+                entity.typeId !== grandDefinition.displayId) return;
+            this.scope.schedule(1, () => this.checkLoadedVisual(entity));
         };
         world.afterEvents.entityLoad.subscribe(onEntityLoad);
         this.scope.own("entityLoad", () => world.afterEvents.entityLoad.unsubscribe(onEntityLoad));
@@ -66,9 +51,69 @@ class PianoWorld {
         };
         world.afterEvents.playerButtonInput.subscribe(onScoreInput);
         this.scope.own("scoreInput", () => world.afterEvents.playerButtonInput.unsubscribe(onScoreInput));
+        this.scope.own("deferredVisuals", () => this.deferredVisuals.clear());
     }
 
-    get(location: InstrumentLocation): PianoRuntime | undefined {
+    private checkLoadedVisual(entity: Entity) {
+        const id = entity.id;
+        try {
+            if (this.reconcileLoadedVisual(entity)) this.deferredVisuals.delete(id);
+            else this.deferredVisuals.set(id, entity);
+        } catch (error) {
+            if (isUnloadedChunkError(error) && entity.isValid) this.deferredVisuals.set(id, entity);
+            else {
+                this.deferredVisuals.delete(id);
+                if (entity.isValid) log.warn("恢复已加载的钢琴显示失败", error, { entity: id });
+            }
+        }
+    }
+
+    private reconcileLoadedVisual(entity: Entity): boolean {
+        if (!entity.isValid) return true;
+        const isScore = entity.typeId === SCORE_STAND_ENTITY;
+        const pos = displayAnchor(entity);
+        if (!pos || (isScore && entity.getProperty(SCORE_MOUNTED) !== true)) {
+            removePianoDisplay(entity);
+            return true;
+        }
+        const ownerDimension = displayAnchorDimension(entity);
+        const currentDimension = entity.dimension;
+        const dimension = ownerDimension && ownerDimension !== currentDimension.id
+            ? world.getDimension(ownerDimension.replace(/^minecraft:/, ""))
+            : currentDimension;
+        if (!dimension.isChunkLoaded(pos)) return false;
+
+        const block = dimension.getBlock(pos);
+        if (!block?.isValid) return false;
+        const location = resolveInstrument(block);
+        if (!location || (!isScore && pianoDisplayType(location) !== entity.typeId) ||
+            location.pos.x !== pos.x || location.pos.y !== pos.y || location.pos.z !== pos.z) {
+            removePianoDisplay(entity);
+            return true;
+        }
+        const integrity = inspectInstrument(location);
+        if (integrity === "unloaded") return false;
+        const center = pianoCenter(location);
+        reconcilePianoVisual(entity, location, center);
+        if (integrity === "incomplete") {
+            destroyInstrument(location, false);
+            if (entity.isValid) removePianoDisplay(entity);
+            return true;
+        }
+        const current = this.pianos.get(instrumentKey(dimension, pos)) ?? (this.isNear(location) ? this.get(location) : undefined);
+        if (!entity.isValid) return true;
+        if (isScore) {
+            if ((current?.scoreId && current.scoreId !== entity.id) || current?.settings?.scoreMounted === false) {
+                removePianoDisplay(entity);
+            }
+        } else {
+            const keep = current?.displayEntity;
+            if (keep && keep.id !== entity.id) return removeDuplicateDisplay(entity, keep, location, center);
+        }
+        return true;
+    }
+
+    get(location: InstrumentLocation, repairIncomplete = false): PianoRuntime | undefined {
         const key = instrumentKey(location.dimension, location.pos);
         let piano = this.pianos.get(key);
         if (piano && (!piano.isAlive() || piano.location.direction !== location.direction ||
@@ -83,15 +128,21 @@ class PianoWorld {
                 () => this.active.add(runtime),
                 (player, midis) => animatePianoPress(player, runtime, midis),
             );
-            if (runtime.verify(tick) !== "complete") {
+            const integrity = runtime.verify(tick);
+            if (integrity !== "complete") {
                 runtime.dispose(false);
+                if (repairIncomplete && integrity === "incomplete") destroyInstrument(location, false);
                 return;
             }
             this.pianos.set(key, runtime);
             this.created.publish(runtime);
             piano = runtime;
-        } else if (piano.verify(tick) !== "complete") {
-            return;
+        } else {
+            const integrity = piano.verify(tick);
+            if (integrity !== "complete") {
+                if (repairIncomplete && integrity === "incomplete") destroyInstrument(location, false);
+                return;
+            }
         }
         piano.lastNearby = tick;
         piano.ensureVisual(tick);
@@ -100,8 +151,11 @@ class PianoWorld {
 
     blockTick(location: InstrumentLocation) {
         if (!this.isNear(location)) return;
-        const piano = this.get(location);
-        if (!piano && inspectInstrument(location) === "incomplete") destroyInstrument(location, false);
+        // Any surviving cell can discover a piano whose anchor was removed.
+        const key = instrumentKey(location.dimension, location.pos);
+        if (this.checkedBlockTicks.has(key)) return;
+        this.checkedBlockTicks.add(key);
+        this.get(location, true);
     }
 
     beginInteraction(player: Player) {
@@ -190,6 +244,7 @@ class PianoWorld {
     }
 
     private sweep() {
+        this.checkedBlockTicks.clear();
         const nearby = new Map<string, Vector3[]>();
         for (const player of world.getAllPlayers()) {
             const id = player.dimension.id;
@@ -198,6 +253,7 @@ class PianoWorld {
             nearby.set(id, group);
         }
         this.nearby = nearby;
+        for (const entity of this.deferredVisuals.values()) this.checkLoadedVisual(entity);
         const tick = system.currentTick;
         for (const piano of this.pianos.values()) {
             try {

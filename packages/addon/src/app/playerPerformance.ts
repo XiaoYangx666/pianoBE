@@ -1,4 +1,5 @@
 import type { PianoRuntime } from "@app/PianoRuntime";
+import type { Disposable } from "@begame/minecraft/scope";
 import {
     allocateHands,
     DEFAULT_LEFT_POS,
@@ -6,7 +7,8 @@ import {
     handTimelineClip,
 } from "@domain/piano/handAllocation";
 import { PIANO_BENCH_SEAT } from "@platform/benchSeat";
-import { reportPianoError } from "@runtime/scope";
+import { hostScope } from "@platform/host";
+import { PianoScope, reportPianoError } from "@runtime/scope";
 import { system } from "@minecraft/server";
 import type { Player } from "@minecraft/server";
 
@@ -26,11 +28,15 @@ interface Performance {
     seated: boolean;
     leftPos: number;
     rightPos: number;
-    checkRun?: number;
+    checkRun?: Disposable;
     detach?: () => void;
 }
 
 const performing = new Map<string, Performance>();
+const scope = new PianoScope(hostScope, "playerPerformance");
+scope.own("performances", () => {
+    for (const [id, performance] of performing) stop(id, performance);
+});
 
 function facingPiano(yawDegrees: number, right: PianoRuntime["right"]) {
     const yaw = yawDegrees * Math.PI / 180;
@@ -66,7 +72,7 @@ function stop(id: string, performance: Performance) {
     if (performing.get(id) !== performance) return;
     performing.delete(id);
     performance.detach?.();
-    if (performance.checkRun !== undefined) system.clearRun(performance.checkRun);
+    performance.checkRun?.cancel();
     try {
         if (performance.player.isValid) {
             performance.player.playAnimation("animation.pbe.performer.release", {
@@ -81,7 +87,7 @@ function stop(id: string, performance: Performance) {
 }
 
 function scheduleCheck(id: string, performance: Performance, delay: number) {
-    performance.checkRun = system.runTimeout(() => check(id, performance), delay);
+    performance.checkRun = scope.schedule(delay, () => check(id, performance));
 }
 
 function check(id: string, performance: Performance) {

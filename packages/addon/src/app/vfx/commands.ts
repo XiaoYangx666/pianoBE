@@ -1,4 +1,4 @@
-import { Player, ScriptEventSource, system } from "@minecraft/server";
+import { Player, ScriptEventSource, system, type ScriptEventCommandMessageAfterEvent } from "@minecraft/server";
 import {
     PERFORMANCE_MOTIONS, PERFORMANCE_ZONES, isValidPerformanceSymbol, resolvePerformanceColor,
     type PerformanceMotion, type PerformanceZone,
@@ -10,7 +10,8 @@ import {
     type SingleEffectConfig, type VfxCategory,
 } from "@piano/vfx";
 import { inspectInstrument, resolveInstrument } from "@platform/assembly";
-import { loadVfxThemes, saveVfxTheme } from "@platform/storage/vfxPresets";
+import { loadVfxThemes, repairVfxThemes, saveVfxTheme } from "@platform/storage/vfxPresets";
+import type { PianoScope } from "@runtime/scope";
 import {
     activeKeyParticleOverride, getVfxSession, getVfxStatus, startLabPreview, stopLocationVfx,
     summarizeSessionChannels, type LabRequest,
@@ -69,8 +70,8 @@ function parseDrawOptions(effect: string, raw: string): SingleEffectConfig {
     return { effect, color, color2, brush, variant, zone, motion, ...(params ? { params } : {}), level, scale, seconds };
 }
 
-export function registerVfxCommands() {
-    system.afterEvents.scriptEventReceive.subscribe(event => {
+export function registerVfxCommands(scope: PianoScope) {
+    const onScriptEvent = (event: ScriptEventCommandMessageAfterEvent) => {
         if (event.id !== "pbe:vfx" || event.sourceType !== ScriptEventSource.Entity || !(event.sourceEntity instanceof Player)) return;
         const player = event.sourceEntity;
         const [action, args] = words(event.message);
@@ -78,7 +79,7 @@ export function registerVfxCommands() {
 
         try {
             if (action === "help" || !action) {
-                say("list [分类] · draw <特效> [输入] [JSON] · theme <主题> [输入] · compose <输入> <JSON> · save/remove <名称> · status · reset · stop");
+                say("list [分类] · draw <特效> [输入] [JSON] · theme <主题> [输入] · compose <输入> <JSON> · save/remove <名称> · repair-themes · status · reset · stop");
                 say("输入：live / phrase / note / chord / dense / solo");
                 return;
             }
@@ -111,6 +112,10 @@ export function registerVfxCommands() {
                 const [name, body] = words(args);
                 saveVfxTheme(name, action === "save" ? validateVfxTheme(JSON.parse(body)) : undefined);
                 say(action === "save" ? `已保存 ${name}` : `已移除 ${name}`);
+                return;
+            }
+            if (action === "repair-themes") {
+                say(repairVfxThemes() ? "已清除无法读取的自定义主题存储" : "自定义主题存储可以读取，可用 remove 删除指定主题");
                 return;
             }
 
@@ -197,5 +202,7 @@ export function registerVfxCommands() {
         } catch (error) {
             say(error instanceof Error ? error.message : String(error));
         }
-    });
+    };
+    system.afterEvents.scriptEventReceive.subscribe(onScriptEvent);
+    scope.own("commands", () => system.afterEvents.scriptEventReceive.unsubscribe(onScriptEvent));
 }

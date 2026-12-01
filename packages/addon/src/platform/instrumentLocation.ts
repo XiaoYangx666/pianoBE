@@ -13,3 +13,7 @@ export interface InstrumentLocation {
     direction: Cardinal_Direction;
     definition?: InstrumentDefinition;
 }
+
+export function instrumentKey(dimension: Dimension, pos: Vector3): string {
+    return `${dimension.id}:${pos.x},${pos.y},${pos.z}`;
+}

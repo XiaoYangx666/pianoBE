@@ -15,15 +15,17 @@ import { loadPbeSettings } from "@platform/storage/pbeSettingsStore";
 import { worldLibrary } from "@platform/storage/worldLibrary";
 import { setDiagnosticSink } from "@piano/core";
 import { createLogger, routeDiagnostic, setLogLevel } from "@runtime/log";
-import { system, world } from "@minecraft/server";
+import { PianoScope } from "@runtime/scope";
+import { system, world, type PlayerLeaveAfterEvent, type ScriptEventCommandMessageAfterEvent, type StartupEvent } from "@minecraft/server";
 import { Command, initSAPIPro, pcommand } from "sapi-pro";
 
 // core / vfx 的诊断统一走 addon logger，保证控制台前缀和级别一致。
 setDiagnosticSink(routeDiagnostic);
 const log = createLogger("app");
+const scope = new PianoScope(eventHost.scope, "app");
 
 //注册模组组件
-system.beforeEvents.startup.subscribe((e) => {
+const onStartup = (e: StartupEvent) => {
     e.itemComponentRegistry.registerCustomComponent(
         "pbe:placer",
         blockPlacerComponent
@@ -48,7 +50,9 @@ system.beforeEvents.startup.subscribe((e) => {
         "pbe:music_card",
         MusicCardComponent
     );
-});
+};
+system.beforeEvents.startup.subscribe(onStartup);
+scope.own("startup", () => system.beforeEvents.startup.unsubscribe(onStartup));
 
 const blockEvents = createBlockResourceEvents(eventHost, createNativeDropSuppression(eventHost));
 registerPianoBenchEvents(blockEvents);
@@ -57,7 +61,7 @@ blockEvents.start();
 registerVfx();
 
 // 世界动态属性不能在模块求值期访问（early execution），延后到首个游戏刻加载配置。
-system.run(() => {
+scope.schedule(1, () => {
     try {
         loadPbeSettings();
     } catch (error) {
@@ -73,16 +77,18 @@ system.run(() => {
 });
 
 // 玩家离开时清空 MIDI 导入进度与演奏动画状态；其它表单实例会随各自 show() 结束自动释放。
-world.afterEvents.playerLeave.subscribe((e) => {
+const onPlayerLeave = (e: PlayerLeaveAfterEvent) => {
     invalidateMidiImport(e.playerId);
     clearPlayerPerformance(e.playerId);
-});
+};
+world.afterEvents.playerLeave.subscribe(onPlayerLeave);
+scope.own("playerLeave", () => world.afterEvents.playerLeave.unsubscribe(onPlayerLeave));
 
 // 启动标记：确认行为包脚本已加载及其构建目标（模板包=client / 服务器专用包=server）
 log.info("主脚本已加载", { target: __PIANO_TARGET__ });
 
 // 现场排查时临时打开细节日志：/scriptevent pbe:log debug
-system.afterEvents.scriptEventReceive.subscribe((event) => {
+const onLogEvent = (event: ScriptEventCommandMessageAfterEvent) => {
     if (event.id !== "pbe:log") return;
     const level = event.message.trim().toLowerCase();
     if (level !== "debug" && level !== "info" && level !== "warn" && level !== "error") return;
@@ -90,7 +96,9 @@ system.afterEvents.scriptEventReceive.subscribe((event) => {
     log.info("日志级别已切换", { level });
     const player = event.sourceEntity as { sendMessage?: (message: string) => void } | undefined;
     player?.sendMessage?.(`§a[PianoBE] 日志级别：${level}`);
-});
+};
+system.afterEvents.scriptEventReceive.subscribe(onLogEvent);
+scope.own("logCommand", () => system.afterEvents.scriptEventReceive.unsubscribe(onLogEvent));
 
 initSAPIPro({
     name: "**NAME**",
@@ -134,15 +142,16 @@ pcommand.registerNative(
 // 折叠 + 死代码消除整体裁剪（产物不含 serverAdmin/serverNet/在线转录代码）。
 if (__PIANO_TARGET__ === "server") {
     log.debug("server 构建：20 tick 后尝试初始化远程曲库");
-    system.runTimeout(async () => {
+    scope.schedule(20, async () => {
         try {
             const { initServerAdmin } = await import("./serverAdmin.js");
+            if (scope.disposed) return;
             const backend = await initServerAdmin();
-            if (!backend) return;
+            if (!backend || scope.disposed) return;
             const { initServerFeatures } = await import("./server/features.js");
-            initServerFeatures(backend);
+            if (!scope.disposed) initServerFeatures(backend);
         } catch (e) {
             log.warn("远程曲库初始化失败，使用内嵌曲库", e);
         }
-    }, 20);
+    });
 }

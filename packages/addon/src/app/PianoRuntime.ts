@@ -12,10 +12,10 @@ import { pianoSoundId, velocityLayerIndex, velocityVolume, type MusicSelection, 
 import { RightOffsets } from "@domain/geometry/offsets";
 import { summonParticle } from "@platform/particle";
 import { Signal } from "@domain/util/signal";
-import { PianoDisplay, readCardFromDisplay, recoverScoreStand, removeScoreStand, SCORE_SPREAD, SCORE_VARIANT, setCardInserted } from "@platform/display";
+import { PianoDisplay, readCardFromDisplay, reconcilePianoVisual, recoverScoreStand, removePianoDisplay, removeScoreStand, SCORE_SPREAD, SCORE_VARIANT, setCardInserted } from "@platform/display";
 import { digitalPianoHitModel, grandPianoHitModel, pianoModelOffset } from "@domain/geometry/keyRay";
 import { DEFAULT_PIANO_SETTINGS, pianoTextColor, type PianoSettings } from "@domain/piano/settings";
-import { AVAILABLE_SCORES, scoreIndexOf, scorePages } from "@domain/score/score";
+import { scoreIndexOf, scorePages } from "@domain/score/score";
 import { SWEEP_INTERVAL, TEXT_SETTINGS, VERIFY_INTERVAL, NOTE_RELEASE_SECONDS } from "@app/pianoConfig";
 import { PianoMusic } from "@app/music/pianoMusic";
 import { CardSlot } from "@platform/storage/cardSlot";
@@ -73,6 +73,7 @@ export class PianoRuntime {
     private verifiedAt = -Infinity;
     private integrity: ReturnType<typeof inspectInstrument> = "unloaded";
     private visualRetryAt = 0;
+    private nextVisualCheck = 0;
     private scoreRetryAt = 0;
     private scoreUnmounted = false;
     private nextScoreTurn = 0;
@@ -97,7 +98,7 @@ export class PianoRuntime {
         this.scope.own("midi", () => this.midi?.end());
         this.scope.own("display", () => this.display?.dispose(this.removeVisualOnDispose));
         this.scope.own("score", () => {
-            if (this.removeVisualOnDispose) removeScoreStand(this.location, this.center);
+            if (this.removeVisualOnDispose) this.removeScoreVisual();
         });
     }
 
@@ -206,16 +207,22 @@ export class PianoRuntime {
 
     ensureVisual(tick: number) {
         if (this.disposed || tick < this.visualRetryAt) return;
-        if (this.display?.entity.isValid && (!this.hasScreen || this.text)) {
-            this.syncScore(tick);
-            return;
-        }
         try {
+            if (this.display?.entity.isValid && (!this.hasScreen || this.text)) {
+                if (tick >= this.nextVisualCheck) {
+                    reconcilePianoVisual(this.display.entity, this.location, this.center);
+                    if (this.score?.isValid) reconcilePianoVisual(this.score, this.location, this.center);
+                    this.nextVisualCheck = tick + SWEEP_INTERVAL;
+                }
+                this.syncScore(tick);
+                return;
+            }
             this.visualScope?.dispose();
             this.visualScope = undefined;
             this.text = undefined;
             this.textValue = undefined;
             this.display = PianoDisplay.recover(this.location, this.center);
+            this.display.bind(this.location);
             this.syncScore(tick);
             if (this.hasScreen) {
                 this.visualScope = this.scope.child("visual");
@@ -236,33 +243,25 @@ export class PianoRuntime {
         }
     }
 
+    private removeScoreVisual() {
+        try {
+            if (this.score?.isValid) removePianoDisplay(this.score);
+        } finally {
+            removeScoreStand(this.location, this.center);
+        }
+    }
+
     private syncScore(tick: number) {
         const settings = this.settings;
         if (!settings || tick < this.scoreRetryAt) return;
         // 没有导入曲谱时也允许安装空白谱架；导入曲谱后按原设置自动换成真实谱面。
-        if (AVAILABLE_SCORES.length === 0) {
-            try {
-                if (settings.scoreMounted && !this.score?.isValid) {
-                    this.scoreUnmounted = false;
-                    this.score = recoverScoreStand(this.location, this.center, 0);
-                } else if (!settings.scoreMounted && !this.scoreUnmounted) {
-                    removeScoreStand(this.location, this.center);
-                    this.score = undefined;
-                    this.scoreUnmounted = true;
-                }
-            } catch (error) {
-                this.scoreRetryAt = tick + SWEEP_INTERVAL;
-                log.warn("同步空白谱架失败", error, { piano: this.logPiano });
-            }
-            return;
-        }
         const variant = scoreIndexOf(settings.scoreId);
         try {
             if (settings.scoreMounted && !this.score?.isValid) {
                 this.scoreUnmounted = false;
                 this.score = recoverScoreStand(this.location, this.center, variant);
             } else if (!settings.scoreMounted && !this.scoreUnmounted) {
-                removeScoreStand(this.location, this.center);
+                this.removeScoreVisual();
                 this.score = undefined;
                 this.scoreUnmounted = true;
                 return;
